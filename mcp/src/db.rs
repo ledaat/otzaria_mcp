@@ -1819,6 +1819,39 @@ impl Db {
     }
 
     /// Find a category by its title path (`תנ"ך/תורה`), ignoring gershayim style.
+    /// Every category titled `title` (normalized as references are), wherever it stands.
+    pub fn categories_by_title(&self, title: &str) -> Result<Vec<i64>> {
+        let want = refs::normalize_ref(title);
+        if want.is_empty() {
+            return Ok(vec![]);
+        }
+        let inner = self.lock()?;
+        let mut stmt = inner
+            .conn
+            .prepare("SELECT id, title FROM category ORDER BY id")?;
+        let ids = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, t)| refs::normalize_ref(t) == want)
+            .map(|(id, _)| id)
+            .collect();
+        Ok(ids)
+    }
+
+    /// The category a book is filed under (`None`: no such book, or none).
+    pub fn book_category_id(&self, book_id: i64) -> Result<Option<Option<i64>>> {
+        let inner = self.lock()?;
+        Ok(inner
+            .conn
+            .query_row(
+                "SELECT categoryId FROM book WHERE id = ?1",
+                [book_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?)
+    }
+
     pub fn category_by_path(&self, path: &str) -> Result<Option<i64>> {
         let norm = |s: &str| refs::normalize_ref(s);
         let parts: Vec<String> = path
