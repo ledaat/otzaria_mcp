@@ -116,6 +116,15 @@ pub struct GetTextParams {
     /// Lines to include before the starting line (default 0, max 40).
     #[serde(default)]
     pub before: Option<u32>,
+    /// Remove nikud, as the app's reader does with "הסר ניקוד" (default false). Use it
+    /// for vocalized texts (Tanakh, siddur, Mishnah, vocalized editions) when the wording
+    /// is wanted rather than the vowels.
+    #[serde(default)]
+    pub remove_nikud: Option<bool>,
+    /// Remove te'amim (default: as remove_nikud). With both, maqaf and paseq become
+    /// spaces, as in the reader.
+    #[serde(default)]
+    pub remove_teamim: Option<bool>,
     /// Number of lines to return (default 50, capped at 200).
     #[serde(default)]
     pub limit: Option<u32>,
@@ -1005,7 +1014,9 @@ impl OtzariaServer {
                        next_line_index for paging; pass `version` to read another edition listed in \
                        get_book_info.versions. Personal books and attached databases (a link with \
                        source=user / source=db:<slug>): numbered lines with the heading path, the \
-                       starting line marked >>. line_index is a line address, not a page number.",
+                       starting line marked >>. line_index is a line address, not a page number. \
+                       remove_nikud (and remove_teamim, which follows it by default) returns the text as \
+                       the app's reader shows it with \"הסר ניקוד\": use it for vocalized texts.",
         annotations(read_only_hint = true)
     )]
     pub async fn get_text(
@@ -1015,6 +1026,8 @@ impl OtzariaServer {
     ) -> Result<CallToolResult, ErrorData> {
         let before = i64::from(p.before.unwrap_or(0).min(40));
         let limit = p.limit.unwrap_or(50).clamp(1, 200) as i64;
+        let nikud = p.remove_nikud.unwrap_or(false);
+        let teamim = p.remove_teamim.unwrap_or(nikud);
         let (book_id, line_index) = match p.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
         {
             Some(url) => {
@@ -1033,8 +1046,24 @@ impl OtzariaServer {
                         "before": before,
                         "after": (limit - 1).min(80),
                     });
-                    return semantic_call(sem, "/text", body, crate::semantic::format::get_text)
-                        .await;
+                    return semantic_call(sem, "/text", body, move |out| {
+                        if !(nikud || teamim) {
+                            return crate::semantic::format::get_text(out);
+                        }
+                        let mut out = out.clone();
+                        for line in out
+                            .get_mut("lines")
+                            .and_then(serde_json::Value::as_array_mut)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Some(t) = line.get("text").and_then(serde_json::Value::as_str) {
+                                line["text"] = json!(crate::text::remove_marks(t, nikud, teamim));
+                            }
+                        }
+                        crate::semantic::format::get_text(&out)
+                    })
+                    .await;
                 }
                 (book_id, line_index)
             }
@@ -1061,7 +1090,14 @@ impl OtzariaServer {
         })
         .await?;
         match result {
-            Some(r) => Self::respond(&snap, to_json(r)?),
+            Some(mut r) => {
+                if nikud || teamim {
+                    for line in &mut r.lines {
+                        line.content = crate::text::remove_marks(&line.content, nikud, teamim);
+                    }
+                }
+                Self::respond(&snap, to_json(r)?)
+            }
             None => Err(invalid(format!("no book found with book_id={book_id}"))),
         }
     }
