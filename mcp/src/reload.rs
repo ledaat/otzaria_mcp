@@ -67,6 +67,12 @@ impl Library {
         Arc::clone(&self.inner.read().unwrap())
     }
 
+    /// Files currently visible to the server, including WAL edits that the
+    /// watcher has not published yet. Call from a blocking worker.
+    pub(crate) fn observed_fingerprint(&self) -> String {
+        fingerprint(&self.paths)
+    }
+
     pub fn read_admission(&self) -> &Gate {
         &self.reads
     }
@@ -258,13 +264,20 @@ pub fn hash_strings(items: &[String]) -> String {
 
 fn hash_file(path: &Path, wal: bool, hasher: &mut impl Hasher) {
     path.hash(hasher);
+    #[cfg(not(windows))]
     let metadata = std::fs::metadata(path).ok();
+    #[cfg(windows)]
+    let (metadata, identity) = crate::windows_file::metadata(path)
+        .map(|(meta, identity)| (Some(meta), Some(identity)))
+        .unwrap_or_default();
     let metadata = metadata.filter(|meta| !wal || meta.len() > 0);
     metadata.is_some().hash(hasher);
     if let Some(meta) = metadata {
         meta.len().hash(hasher);
         meta.modified().ok().hash(hasher);
         meta.created().ok().hash(hasher);
+        #[cfg(windows)]
+        identity.hash(hasher);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

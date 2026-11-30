@@ -3,18 +3,22 @@
 //! captures the current snapshot only when it starts, and responses are stamped
 //! with `schema_version` + `data_version` (the snapshot fingerprint).
 
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::admission::{Admitted, Error as AdmissionError};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::db::{Db, Era};
 use crate::findref::{FindRefRequest, MAX_BATCH, RESOLVER};
+use crate::refs::RefCandidate;
 use crate::reload::{Library, Snapshot};
 use crate::search::{self, Mode, SearchRequest, WordOptions};
 use crate::secondary::Source;
@@ -346,12 +350,57 @@ pub struct ResolveRefsParams {
     /// As resolve_ref's `exclude_book_level` (default false).
     #[serde(default)]
     pub exclude_book_level: Option<bool>,
-    /// As resolve_ref's `heref_fallback` (default true).
+    /// As resolve_ref's `heref_fallback` (default false for a batch: a
+    /// full scan of every line per miss).
     #[serde(default)]
     pub heref_fallback: Option<bool>,
     /// As resolve_ref's `snippets` (default true).
     #[serde(default)]
     pub snippets: Option<bool>,
+}
+
+const MAX_BATCH_CANDIDATES: usize = 20_000;
+const MAX_REFERENCE_BYTES: usize = 1_024;
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ReferenceOutcome {
+    Matches {
+        count: usize,
+        candidates: Vec<RefCandidate>,
+        ms: u64,
+    },
+    Error {
+        error: String,
+    },
+}
+
+#[derive(Serialize)]
+struct ReferenceResult<'a> {
+    reference: &'a str,
+    #[serde(flatten)]
+    outcome: &'a ReferenceOutcome,
+}
+
+#[derive(Serialize)]
+struct ReferenceBatch<'a> {
+    count: usize,
+    results: Vec<ReferenceResult<'a>>,
+    schema_version: Option<i64>,
+    data_version: String,
+    resolver: &'static str,
+    timing_ms: BatchTiming,
+}
+
+#[derive(Serialize)]
+struct BatchTiming {
+    total: u64,
+}
+
+struct BatchGeneration {
+    schema_version: Option<i64>,
+    published: String,
+    observed: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1079,10 +1128,12 @@ impl OtzariaServer {
         name = "resolve_refs",
         description = "resolve_ref for many references in one call — e.g. every citation of a note, or \
                        every variant of every citation. Same parameters (`limit`, `sources`, \
-                       `exclude_book_level`, `heref_fallback`, `snippets`) applied to all; `results` holds \
-                       one entry per reference, in order: {reference, count, candidates, ms}, or \
-                       {reference, error} for one that failed. `resolver` names the generation of the \
-                       answers (unchanged while the same reference gets the same candidates), for caching.",
+                       `exclude_book_level`, `heref_fallback`, `snippets`) applied to all, except that the \
+                       full-library heRef fallback is off unless asked for; `results` holds one entry per \
+                       reference, in order: {reference, count, candidates, ms}, or {reference, error} for \
+                       one that failed. Repeated references are resolved once. \
+                       `resolver` names the generation of the answers (unchanged while the same reference \
+                       gets the same candidates), for caching.",
         annotations(read_only_hint = true)
     )]
     pub async fn resolve_refs(
@@ -1090,42 +1141,131 @@ impl OtzariaServer {
         Parameters(p): Parameters<ResolveRefsParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        if p.references.len() > MAX_BATCH {
-            return Err(ErrorData::invalid_params(
-                format!("at most {MAX_BATCH} references per call"),
-                None,
-            ));
-        }
-        let admitted = self
-            .lib
-            .read_admission()
-            .acquire(context.ct)
-            .await
-            .map_err(admission_error)?;
+        // A full-library heRef scan per miss is opt-in for batches.
         let req = FindRefRequest::new(
             p.limit,
             p.sources,
             p.exclude_book_level,
-            p.heref_fallback,
+            Some(p.heref_fallback.unwrap_or(false)),
             p.snippets,
         );
-        let secondary = self.lib.secondary();
-        let refs = p.references;
-        let (snap, (results, ms)) = run_blocking(admitted, self.lib.clone(), move |_snap, db| {
-            let t = std::time::Instant::now();
-            let r = crate::findref::resolve_batch(db, &secondary, &refs, &req);
-            Ok((r, t.elapsed().as_millis() as u64))
-        })
-        .await?;
-        Self::respond(
-            &snap,
-            json!({
-                "count": results.len(),
-                "results": results,
-                "resolver": RESOLVER,
-                "timing_ms": { "total": ms },
-            }),
-        )
+        if !(1..=MAX_BATCH).contains(&p.references.len()) {
+            return Err(invalid(format!(
+                "provide between 1 and {MAX_BATCH} references"
+            )));
+        }
+        if p.references.len() * req.limit as usize > MAX_BATCH_CANDIDATES {
+            return Err(invalid(format!(
+                "references times limit must be at most {MAX_BATCH_CANDIDATES}; lower limit or split the batch"
+            )));
+        }
+        if p.references.iter().any(|r| r.len() > MAX_REFERENCE_BYTES) {
+            return Err(invalid(format!(
+                "each reference must be at most {MAX_REFERENCE_BYTES} UTF-8 bytes"
+            )));
+        }
+
+        let start = Instant::now();
+        let references: Vec<&str> = p.references.iter().map(|r| r.trim()).collect();
+        let mut answers = HashMap::new();
+        let mut generation: Option<BatchGeneration> = None;
+        for &reference in &references {
+            let Entry::Vacant(entry) = answers.entry(reference) else {
+                continue;
+            };
+            if reference.is_empty() {
+                entry.insert(ReferenceOutcome::Error {
+                    error: "reference must not be empty".to_string(),
+                });
+                continue;
+            }
+
+            // Acquire once per distinct reference. Other reads can run between
+            // lookups, and a cancelled batch starts no further blocking work.
+            let admitted = self
+                .lib
+                .read_admission()
+                .acquire(context.ct.clone())
+                .await
+                .map_err(admission_error)?;
+            let query = reference.to_string();
+            let expected = generation
+                .as_ref()
+                .map(|version| (version.published.clone(), version.observed.clone()));
+            let library = self.lib.clone();
+            let req = req.clone();
+            let (outcome, first_generation) = admitted
+                .run(move || {
+                    let snapshot = library.current();
+                    let observed = library.observed_fingerprint();
+                    if expected.as_ref().is_some_and(|(published, version)| {
+                        *published != snapshot.fingerprint || *version != observed
+                    }) {
+                        return None;
+                    }
+                    let first_generation = expected.is_none().then(|| BatchGeneration {
+                        schema_version: snapshot.db.schema_version(),
+                        published: snapshot.fingerprint.clone(),
+                        observed: observed.clone(),
+                    });
+                    let start = Instant::now();
+                    let secondary = library.secondary();
+                    let outcome =
+                        match crate::findref::resolve(&snapshot.db, &secondary, &query, &req) {
+                            Ok(candidates) => ReferenceOutcome::Matches {
+                                count: candidates.len(),
+                                candidates,
+                                ms: start.elapsed().as_millis() as u64,
+                            },
+                            Err(error) => ReferenceOutcome::Error {
+                                error: format!("{error:#}"),
+                            },
+                        };
+                    (library.observed_fingerprint() == observed)
+                        .then_some((outcome, first_generation))
+                })
+                .await
+                .map_err(admission_error)?
+                .ok_or_else(|| {
+                    ErrorData::internal_error(
+                        "library changed while resolving references; retry the batch",
+                        Some(json!({ "reason": "library_changed" })),
+                    )
+                })?;
+            if let Some(first_generation) = first_generation {
+                generation = Some(first_generation);
+            }
+            entry.insert(outcome);
+        }
+        if context.ct.is_cancelled() {
+            return Err(admission_error(AdmissionError::Cancelled));
+        }
+        let (schema_version, data_version) = generation
+            .map(|version| (version.schema_version, version.observed))
+            .unwrap_or_else(|| {
+                let snapshot = self.lib.current();
+                (snapshot.schema_version, snapshot.fingerprint.clone())
+            });
+        let results = references
+            .into_iter()
+            .map(|reference| ReferenceResult {
+                reference,
+                outcome: &answers[reference],
+            })
+            .collect::<Vec<_>>();
+        let response = ReferenceBatch {
+            count: results.len(),
+            results,
+            schema_version,
+            data_version,
+            resolver: RESOLVER,
+            timing_ms: BatchTiming {
+                total: start.elapsed().as_millis() as u64,
+            },
+        };
+        let text = serde_json::to_string(&response)
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(
