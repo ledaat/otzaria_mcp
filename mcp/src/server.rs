@@ -21,7 +21,7 @@ use crate::findref::{FindRefRequest, MAX_BATCH, RESOLVER};
 use crate::refs::RefCandidate;
 use crate::reload::{Library, Snapshot};
 use crate::search::{self, Mode, SearchRequest, WordOptions};
-use crate::secondary::Source;
+use crate::secondary::{SecondarySet, Source};
 
 #[derive(Clone)]
 pub struct OtzariaServer {
@@ -100,11 +100,22 @@ pub struct LookupTitleParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetTextParams {
-    /// Book id (from search_books / resolve_ref / full_text_search).
-    pub book_id: i64,
+    /// Library book id (from search_books / resolve_ref / full_text_search). Give either
+    /// book_id (+ line_index) or url.
+    #[serde(default)]
+    pub book_id: Option<i64>,
     /// 0-based line index to start from (a line address, NOT a page offset). Default 0.
     #[serde(default)]
     pub line_index: Option<i64>,
+    /// An otzaria:// link instead of book_id + line_index, as full_text_search,
+    /// resolve_ref and semantic_search return them:
+    /// otzaria://open/book/<id>?index=<line>, with source=user (a personal book) or
+    /// source=db:<slug> (an attached database) for books outside the library.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Lines to include before the starting line (default 0, max 40).
+    #[serde(default)]
+    pub before: Option<u32>,
     /// Number of lines to return (default 50, capped at 200).
     #[serde(default)]
     pub limit: Option<u32>,
@@ -165,17 +176,26 @@ pub struct WordOptionsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 pub struct SearchFilterParams {
-    /// Category paths, e.g. "תנ\"ך/תורה". Categories and book_ids form one OR scope;
-    /// era, author and base_only dimensions each intersect that scope (AND).
+    /// Categories by path ("תנ\"ך/תורה") or by title ("אנציקלופדיה תלמודית", every category
+    /// of that name), in the library and in personal books and attached databases alike
+    /// (the app files them into one tree). Categories, book_ids and book_uids form one OR
+    /// scope; era, author and base_only dimensions each intersect that scope (AND).
     #[serde(default)]
     pub categories: Option<Vec<String>>,
-    /// Restrict to categories by id (from browse_categories).
+    /// Library categories by id (from browse_categories). For a personal or attached
+    /// category, pass its title or path in `categories`.
     #[serde(default)]
     pub category_ids: Option<Vec<i64>>,
-    /// Book ids. With no category filters, search only these books; with categories,
-    /// include these books OR the selected categories (the app's scope-tree semantics).
+    /// Library book ids. With no category filters, search only these books; with
+    /// categories, include these books OR the selected categories (the app's scope-tree
+    /// semantics).
     #[serde(default)]
     pub book_ids: Option<Vec<i64>>,
+    /// Books of any source by their `book_uid` (as search_books and resolve_ref give it):
+    /// "id:<n>" (library), "uid:<n>" (a personal book), "db:<slug>:<n>" (an attached
+    /// database). Same scope semantics as book_ids.
+    #[serde(default)]
+    pub book_uids: Option<Vec<String>>,
     /// Restrict by era: "תורה שבכתב", "חז\"ל", "ראשונים", "אחרונים", "מחברי זמננו"
     /// (or torah/chazal/rishonim/acharonim/modern).
     #[serde(default)]
@@ -503,9 +523,188 @@ fn facet_segment(s: &str) -> String {
     s.replace('/', "\u{05BE}").trim().to_string()
 }
 
+const PERSONAL_ROOT: &str = "ספרים אישיים";
+
+/// The facet paths the app may have indexed a secondary database's category under. The app
+/// files that database's tree into its library tree: personal books' categories merge into
+/// the library's of the same names (their "ספרים אישיים" root, if any, dropped), an attached
+/// database's merge into the library or sit under "ספרים אישיים/<its name>". A path that
+/// is not in the index matches nothing, so every candidate goes into the OR scope.
+fn secondary_facets(spec: &crate::secondary::SecondarySpec, path: &str) -> Vec<String> {
+    let mut out = vec![path.to_string()];
+    let root = format!("/{PERSONAL_ROOT}");
+    match &spec.source {
+        Source::User => {
+            if let Some(rest) = path.strip_prefix(&root).filter(|r| r.starts_with('/')) {
+                out.push(rest.to_string());
+            }
+        }
+        Source::Attached(_) if !spec.name.trim().is_empty() => {
+            out.push(format!("{root}/{}{path}", spec.name.trim()));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The facet paths of the categories a filter names, in every source: by path first; a
+/// name that is no path anywhere is taken as a title (every category so named).
+fn category_facets(
+    db: &Db,
+    secondary: &SecondarySet,
+    category: &str,
+) -> anyhow::Result<Vec<String>> {
+    let sec: Vec<(&crate::secondary::SecondarySpec, Arc<Db>)> = secondary
+        .dbs
+        .iter()
+        .filter_map(|s| s.db().map(|d| (&s.spec, d)))
+        .collect();
+    let dbs: Vec<(Option<&crate::secondary::SecondarySpec>, &Db)> = std::iter::once((None, db))
+        .chain(sec.iter().map(|(spec, d)| (Some(*spec), d.as_ref())))
+        .collect();
+    fn push(
+        facets: &mut Vec<String>,
+        spec: Option<&crate::secondary::SecondarySpec>,
+        f: Option<String>,
+    ) {
+        let Some(f) = f else { return };
+        let all = match spec {
+            Some(spec) => secondary_facets(spec, &f),
+            None => vec![f],
+        };
+        for f in all {
+            if !facets.contains(&f) {
+                facets.push(f);
+            }
+        }
+    }
+    // A personal category may be named by its path inside the library's tree.
+    let personal = format!("{PERSONAL_ROOT}/{}", category.trim_matches('/'));
+    let mut facets: Vec<String> = Vec::new();
+    for (spec, d) in &dbs {
+        // one broken database must not sink the search
+        let mut id = d.category_by_path(category).ok().flatten();
+        if id.is_none() && spec.is_some_and(|s| s.source == Source::User) {
+            id = d.category_by_path(&personal).ok().flatten();
+        }
+        if let Some(id) = id {
+            push(&mut facets, *spec, d.category_facet(id).unwrap_or(None));
+        }
+    }
+    if facets.is_empty() && !category.trim_matches('/').contains('/') {
+        for (spec, d) in &dbs {
+            for id in d.categories_by_title(category).unwrap_or_default() {
+                push(&mut facets, *spec, d.category_facet(id).unwrap_or(None));
+            }
+        }
+    }
+    if facets.is_empty() {
+        anyhow::bail!(
+            "no category {category:?} in the library, the personal books or the attached \
+             databases (see browse_categories, search_books)"
+        );
+    }
+    Ok(facets)
+}
+
+/// A book's facet paths from its `book_uid`: its category's path, then the uid.
+fn book_uid_facets(db: &Db, secondary: &SecondarySet, uid: &str) -> anyhow::Result<Vec<String>> {
+    let key = search::BookKey::parse(uid.trim()).ok_or_else(|| {
+        anyhow::anyhow!("book_uid {uid:?} is not id:<n>, uid:<n> or db:<slug>:<n>")
+    })?;
+    let source = key_source(&key);
+    let (spec, sec) = if source == Source::Library {
+        (None, None)
+    } else {
+        let s = secondary
+            .dbs
+            .iter()
+            .find(|s| s.spec.source == source)
+            .ok_or_else(|| anyhow::anyhow!("no {} database for {uid:?}", source.kind()))?;
+        let d = s
+            .db()
+            .ok_or_else(|| anyhow::anyhow!("cannot open the {} database", source.kind()))?;
+        (Some(&s.spec), Some(d))
+    };
+    let book_db: &Db = sec.as_deref().unwrap_or(db);
+    let category = book_db
+        .book_category_id(key.id())?
+        .ok_or_else(|| anyhow::anyhow!("no book {uid:?}"))?;
+    let cat = match category {
+        Some(c) => book_db.category_facet(c)?.unwrap_or_default(),
+        None => String::new(),
+    };
+    let cats = match spec {
+        Some(spec) if !cat.is_empty() => secondary_facets(spec, &cat),
+        _ => vec![cat],
+    };
+    Ok(cats
+        .into_iter()
+        .map(|c| format!("{c}/{}", key.key()))
+        .collect())
+}
+
+/// `search_facet_counts` by book: each book's source, id and title (from its own database).
+fn book_rows(
+    db: &Db,
+    secondary: &SecondarySet,
+    rows: Vec<(String, u32)>,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let keys: Vec<Option<search::BookKey>> = rows
+        .iter()
+        .map(|(fp, _)| search::BookKey::parse(fp))
+        .collect();
+    let mut titles: HashMap<(Source, i64), String> = HashMap::new();
+    let mut wanted: HashMap<Source, Vec<i64>> = HashMap::new();
+    for key in keys.iter().flatten() {
+        wanted.entry(key_source(key)).or_default().push(key.id());
+    }
+    for (source, ids) in wanted {
+        let found = if source == Source::Library {
+            db.book_titles(&ids)?
+        } else {
+            match secondary
+                .dbs
+                .iter()
+                .find(|s| s.spec.source == source)
+                .and_then(|s| s.db())
+            {
+                Some(sdb) => sdb.book_titles(&ids).unwrap_or_default(),
+                None => HashMap::new(),
+            }
+        };
+        titles.extend(found.into_iter().map(|(id, t)| ((source.clone(), id), t)));
+    }
+    Ok(rows
+        .into_iter()
+        .zip(keys)
+        .map(|((fp, n), key)| {
+            let mut row = json!({
+                "book_id": key.as_ref().map(search::BookKey::id),
+                "title": key.as_ref().and_then(|k| titles.get(&(key_source(k), k.id())).cloned()),
+                "file_path": fp,
+                "hits": n,
+            });
+            if let Some(k) = &key {
+                row["source"] = json!(key_source(k).kind());
+            }
+            row
+        })
+        .collect())
+}
+
+fn key_source(key: &search::BookKey) -> Source {
+    match key {
+        search::BookKey::Official(_) => Source::Library,
+        search::BookKey::User(_) => Source::User,
+        search::BookKey::Attached { slug, .. } => Source::Attached(slug.clone()),
+    }
+}
+
 /// Turn the user-facing filters into engine facet paths.
 fn build_facets(
     db: &Db,
+    secondary: &SecondarySet,
     f: Option<SearchFilterParams>,
     legacy: Option<String>,
 ) -> anyhow::Result<Vec<String>> {
@@ -513,10 +712,7 @@ fn build_facets(
     let mut facets: Vec<String> = f.facets.unwrap_or_default();
     facets.extend(legacy);
     for c in f.categories.unwrap_or_default() {
-        match db.category_by_path(&c)? {
-            Some(id) => facets.extend(db.category_facet(id)?),
-            None => anyhow::bail!("no category at path {c:?} (see browse_categories)"),
-        }
+        facets.extend(category_facets(db, secondary, &c)?);
     }
     for id in f.category_ids.unwrap_or_default() {
         match db.category_facet(id)? {
@@ -530,6 +726,9 @@ fn build_facets(
             .ok_or_else(|| anyhow::anyhow!("no book found with book_id={id}"))?;
         let cat = db.category_facet(info.category_id)?.unwrap_or_default();
         facets.push(format!("{cat}/id:{id}"));
+    }
+    for uid in f.book_uids.unwrap_or_default() {
+        facets.extend(book_uid_facets(db, secondary, &uid)?);
     }
     for e in f.eras.unwrap_or_default() {
         let era = Era::parse(&e).ok_or_else(|| anyhow::anyhow!("unknown era {e:?}"))?;
@@ -602,7 +801,7 @@ pub struct CheckQuoteParams {
     #[serde(default)]
     pub line_index: Option<i64>,
     /// otzaria://open/book/<id>?index=<line>, with source=user or source=db:<library> for
-    /// personal and database books, as otzaria_search returns it.
+    /// personal and database books, as semantic_search returns it.
     #[serde(default)]
     pub url: Option<String>,
     /// Lines to scan from the location (default 80, max 400).
@@ -641,19 +840,6 @@ pub struct FindParallelsParams {
     /// Add context only to hits shorter than this many characters; 0 = every hit.
     #[serde(default)]
     pub context_if_shorter: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SemanticGetTextParams {
-    /// otzaria://open/book/<id>?index=<line>, with source=user or source=db:<library> for
-    /// personal and database books, as otzaria_search returns it.
-    pub url: String,
-    /// Lines before (default 2, max 40).
-    #[serde(default)]
-    pub before: Option<i64>,
-    /// Lines after (default 6, max 80).
-    #[serde(default)]
-    pub after: Option<i64>,
 }
 
 #[tool_router]
@@ -812,11 +998,14 @@ impl OtzariaServer {
 
     #[tool(
         name = "get_text",
-        description = "Retrieve lines of a book by book_id starting at a 0-based line_index (decodes the \
-                       library's compressed text and restores schema-7 footnote bodies). Returns each line's heRef and content, total_lines, and \
-                       next_line_index for paging. line_index is a line address (the value full_text_search / \
-                       resolve_ref / get_book_toc return), not a page number. Pass `version` to read another \
-                       edition listed in get_book_info.versions.",
+        description = "Read a book: lines from a 0-based line_index (with `before` lines ahead of it), by \
+                       book_id or by an otzaria:// link (`url`) as full_text_search / resolve_ref / \
+                       semantic_search return it. Library books: decodes the compressed text and restores \
+                       schema-7 footnote bodies; returns each line's heRef and content, total_lines, and \
+                       next_line_index for paging; pass `version` to read another edition listed in \
+                       get_book_info.versions. Personal books and attached databases (a link with \
+                       source=user / source=db:<slug>): numbered lines with the heading path, the \
+                       starting line marked >>. line_index is a line address, not a page number.",
         annotations(read_only_hint = true)
     )]
     pub async fn get_text(
@@ -824,16 +1013,48 @@ impl OtzariaServer {
         Parameters(p): Parameters<GetTextParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let before = i64::from(p.before.unwrap_or(0).min(40));
+        let limit = p.limit.unwrap_or(50).clamp(1, 200) as i64;
+        let (book_id, line_index) = match p.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+        {
+            Some(url) => {
+                let (source, book_id, line_index) = crate::semantic::textutil::parse_book_url(url)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "not an otzaria:// book link: {url:?} \
+                             (otzaria://open/book/<id>?[source=user|db:<slug>&]index=<line>)"
+                        ))
+                    })?;
+                if source != crate::semantic::textutil::SourceKey::Official {
+                    // Personal books and attached databases: their own reader.
+                    let sem = self.semantic_tools()?;
+                    let body = json!({
+                        "url": source.url(book_id, line_index),
+                        "before": before,
+                        "after": (limit - 1).min(80),
+                    });
+                    return semantic_call(sem, "/text", body, crate::semantic::format::get_text)
+                        .await;
+                }
+                (book_id, line_index)
+            }
+            None => (
+                p.book_id
+                    .ok_or_else(|| invalid("give book_id (+ line_index) or url"))?,
+                p.line_index.unwrap_or(0),
+            ),
+        };
         let admitted = self
             .lib
             .read_admission()
             .acquire(context.ct)
             .await
             .map_err(admission_error)?;
-        let line_index = p.line_index.unwrap_or(0).max(0);
-        let limit = p.limit.unwrap_or(50).clamp(1, 200) as i64;
+        // the `before` lines ahead of the starting line come on top of `limit`
+        let start = (line_index.max(0) - before).max(0);
+        let limit = (limit + line_index.max(0) - start).min(200);
+        let line_index = start;
         let strip_html = p.strip_html.unwrap_or(true);
-        let book_id = p.book_id;
         let version = p.version.filter(|v| !v.trim().is_empty());
         let (snap, result) = run_blocking(admitted, self.lib.clone(), move |_snap, db| {
             db.get_text(book_id, line_index, limit, strip_html, version.as_deref())
@@ -883,9 +1104,11 @@ impl OtzariaServer {
                        breaks). Modes: 'advanced' (default; word options: prefixes, suffixes, spelling, \
                        typos, partial word, Aramaic, acronyms, translation; scope; word_match; exclude_query), \
                        'exact', 'fuzzy'. Filters by category, book, era, author, base books. Paging with \
-                       offset/limit; optional grouping. Official hits return canonical book_id + line_index \
-                       (feed into get_text / get_links / get_commentaries); user, external and PDF hits are \
-                       marked by source.",
+                       offset/limit; optional grouping. Scope filters reach personal books and attached \
+                       databases too: a category by title or path, or a book by its book_uid. Every hit \
+                       carries its `source` (official, user, attached, external, pdf), book_id + line_index \
+                       in that source, and a `link` that get_text reads; official book_ids also feed \
+                       get_links / get_commentaries.",
         annotations(read_only_hint = true)
     )]
     pub async fn full_text_search(
@@ -916,9 +1139,10 @@ impl OtzariaServer {
         req.grouping = p.grouping.unwrap_or_else(|| "none".to_string());
         let filters = p.filters;
         let legacy = p.facet;
+        let secondary = self.lib.secondary();
         let (snap, resp) = run_blocking(admitted, self.lib.clone(), move |snap, db| {
             let search = Self::search_of(snap)?;
-            req.facets = build_facets(db, filters, legacy)?;
+            req.facets = build_facets(db, &secondary, filters, legacy)?;
             let facets = req.facets.clone();
             Ok((search.search(&req)?, facets))
         })
@@ -959,9 +1183,10 @@ impl OtzariaServer {
         req.options = word_options(p.options);
         let filters = p.filters;
         let category = p.category;
+        let secondary = self.lib.secondary();
         let (snap, value) = run_blocking(admitted, self.lib.clone(), move |snap, db| {
             let search = Self::search_of(snap)?;
-            req.facets = build_facets(db, filters, None)?;
+            req.facets = build_facets(db, &secondary, filters, None)?;
             match by.as_str() {
                 "book" => {
                     let counts = search.count_by_book(&req)?;
@@ -969,23 +1194,7 @@ impl OtzariaServer {
                     rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
                     let total_books = rows.len();
                     rows.truncate(limit);
-                    let ids: Vec<i64> = rows
-                        .iter()
-                        .filter_map(|(fp, _)| search::parse_official_book_id(fp))
-                        .collect();
-                    let titles = db.book_titles(&ids)?;
-                    let books: Vec<serde_json::Value> = rows
-                        .into_iter()
-                        .map(|(fp, n)| {
-                            let id = search::parse_official_book_id(&fp);
-                            json!({
-                                "book_id": id,
-                                "title": id.and_then(|i| titles.get(&i).cloned()),
-                                "file_path": fp,
-                                "hits": n,
-                            })
-                        })
-                        .collect();
+                    let books: Vec<serde_json::Value> = book_rows(db, &secondary, rows)?;
                     Ok(json!({ "by": "book", "books_with_hits": total_books, "rows": books }))
                 }
                 "category" | "era" | "author" => {
@@ -994,10 +1203,16 @@ impl OtzariaServer {
                         "author" => "/author".to_string(),
                         _ => match category.as_deref().map(str::trim).filter(|c| !c.trim_matches('/').is_empty()) {
                             None => "/".to_string(),
-                            Some(c) => match db.category_by_path(c)? {
-                                Some(id) => db.category_facet(id)?.unwrap_or_else(|| "/".into()),
-                                None => anyhow::bail!("no category at path {c:?}"),
-                            },
+                            Some(c) => {
+                                let facets = category_facets(db, &secondary, c)?;
+                                if facets.len() > 1 {
+                                    anyhow::bail!(
+                                        "{c:?} names several categories ({}); give its path",
+                                        facets.join(", ")
+                                    );
+                                }
+                                facets.into_iter().next().unwrap_or_else(|| "/".into())
+                            }
                         },
                     };
                     let mut counts = search.facet_counts(&req, &prefix)?;
@@ -1426,20 +1641,22 @@ impl OtzariaServer {
     // ── semantic tools (the former otzaria-semantic MCP) ─────────────────────
 
     #[tool(
-        name = "otzaria_search",
-        description = "Semantic search over the whole Otzaria library (Tanakh, Shas, rishonim, acharonim, \
-                       shu\"t, contemporary works), plus Philo's personal seforim and attached book databases \
-                       once their vectors are published into Otzaria's vector set (marked by a source=user / \
-                       source=db:... url), with Otzaria's own Hebrew/Aramaic model. Best for locating a source \
-                       from a paraphrase or loose citation (e.g. 'כמש\"כ התוס' שאין מוקצה אלא בטלטול', 'עי' \
-                       בקצוה\"ח'), or a passage discussing a given sevara. Phrase the query in Hebrew/Aramaic \
-                       like the text you expect to find. Returns Hebrew refs, snippets and otzaria:// links. \
-                       Hits are leads, not facts: read the passage before relying on it (get_text; \
-                       otzaria_get_text for personal/database hits). For words you know verbatim, \
+        name = "semantic_search",
+        description = "Search by meaning, with Otzaria's own Hebrew/Aramaic model and vectors, over the whole \
+                       library (Tanakh, Shas, rishonim, acharonim, shu\"t, contemporary works) and the personal \
+                       seforim and attached book databases whose vectors are in Otzaria's set (their hits carry a \
+                       source=user / source=db:... link). Use it to locate a source from a paraphrase or loose \
+                       citation ('כמש\"כ התוס' שאין מוקצה אלא בטלטול', 'עי' בקצוה\"ח'), to find who else \
+                       discusses a sevara or chakira, and to survey prior treatments of a topic: scope it with \
+                       `categories` (titles or paths, e.g. [\"אנציקלופדיה תלמודית\"], [\"ילקוט ביאורים\"]) to \
+                       ask the reference works, or leave it open to find the same shape in other sugyos. \
+                       Phrase the query the way the text you expect would phrase it. Returns Hebrew refs, \
+                       snippets and otzaria:// links. Hits are leads, not facts: read the passage with \
+                       get_text (it takes the link) before relying on it. For words you know verbatim, \
                        full_text_search is more precise.",
         annotations(read_only_hint = true)
     )]
-    pub async fn otzaria_search(
+    pub async fn semantic_search(
         &self,
         Parameters(p): Parameters<SemanticSearchParams>,
     ) -> Result<CallToolResult, ErrorData> {
@@ -1469,7 +1686,7 @@ impl OtzariaServer {
     }
 
     #[tool(
-        name = "otzaria_check_quote",
+        name = "check_quote",
         description = "Check a quotation (e.g. an OCR'd citation from a sefer) against the library: finds the \
                        best-matching line, returns the library's exact wording, a word-level list of differences \
                        (OCR errors, girsa variants, abbreviations), a verdict (exact / close, with variants / \
@@ -1494,7 +1711,7 @@ impl OtzariaServer {
                        full_text_search and pass book_id + line_index.",
         annotations(read_only_hint = true)
     )]
-    pub async fn otzaria_check_quote(
+    pub async fn check_quote(
         &self,
         Parameters(p): Parameters<CheckQuoteParams>,
     ) -> Result<CallToolResult, ErrorData> {
@@ -1523,7 +1740,7 @@ impl OtzariaServer {
     }
 
     #[tool(
-        name = "otzaria_find_parallels",
+        name = "find_parallels",
         description = "Candidate parallels in the library for a draft note (title + body): the note is cut \
                        into passages, all searched, results merged and deduplicated. Output is explicitly \
                        UNVERIFIED and is for the post-session report (דו\"ח) only: never write these into a \
@@ -1532,7 +1749,7 @@ impl OtzariaServer {
                        rule) and for flagging sources the author may be alluding to.",
         annotations(read_only_hint = true)
     )]
-    pub async fn otzaria_find_parallels(
+    pub async fn find_parallels(
         &self,
         Parameters(p): Parameters<FindParallelsParams>,
     ) -> Result<CallToolResult, ErrorData> {
@@ -1554,23 +1771,6 @@ impl OtzariaServer {
             crate::semantic::format::parallels(out, 280)
         })
         .await
-    }
-
-    #[tool(
-        name = "otzaria_get_text",
-        description = "Verbatim text of Philo's personal seforim and attached book databases around a search \
-                       hit, given its otzaria:// url (source=user / source=db:...): numbered lines with the \
-                       heading path, the centre line marked >>. For library books use get_text.",
-        annotations(read_only_hint = true)
-    )]
-    pub async fn otzaria_get_text(
-        &self,
-        Parameters(p): Parameters<SemanticGetTextParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let sem = self.semantic_tools()?;
-        let body =
-            json!({"url": p.url, "before": p.before.unwrap_or(2), "after": p.after.unwrap_or(6)});
-        semantic_call(sem, "/text", body, crate::semantic::format::get_text).await
     }
 
     fn semantic_tools(&self) -> Result<Arc<SemanticTools>, ErrorData> {
@@ -1624,10 +1824,11 @@ impl ServerHandler for OtzariaServer {
                  publication data and descriptions; library_info reports versions and status. Every \
                  response includes schema_version (library db_version) and data_version (snapshot \
                  fingerprint). Meaning-based tools, over Otzaria's own semantic model and vectors: \
-                 otzaria_search (semantic search, personal and database books too), otzaria_check_quote \
-                 (a quotation's earliest source and its word-level variants), otzaria_find_parallels \
-                 (candidate parallels for a draft note: report only) and otzaria_get_text (personal and \
-                 database books). Treat semantic results as leads to verify.",
+                 semantic_search (search by meaning, personal and database books too), check_quote \
+                 (a quotation's earliest source and its word-level variants) and find_parallels \
+                 (candidate parallels for a draft note: report only); get_text reads any hit's \
+                 otzaria:// link, personal and database books included. Treat semantic results as leads \
+                 to verify.",
             )
     }
 }
@@ -1776,6 +1977,125 @@ fn search_offset(offset: Option<u32>) -> Result<u32, ErrorData> {
 #[cfg(test)]
 mod tests {
     use super::{facet_segment, required_text, search_offset, MAX_SEARCH_OFFSET};
+
+    /// A personal or attached database, as the app's secondary sources are laid out:
+    /// its own category tree (filed into the library's by path) and book ids.
+    fn secondary_db(
+        dir: &std::path::Path,
+        name: &str,
+        categories: &str,
+        books: &str,
+    ) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE category (id INTEGER PRIMARY KEY, parentId INTEGER, title TEXT NOT NULL);
+             CREATE TABLE book (id INTEGER PRIMARY KEY, categoryId INTEGER, title TEXT NOT NULL);
+             INSERT INTO category VALUES {categories};
+             INSERT INTO book VALUES {books};"
+        ))
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn scope_filters_reach_personal_and_attached_books() {
+        use crate::secondary::{SecondaryDb, SecondarySet, SecondarySpec, Source};
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let user = secondary_db(
+            tmp.path(),
+            "user_books.db",
+            "(1, NULL, 'ספרים אישיים'), (2, 1, 'תלמוד בבלי'), (3, 2, 'מחברי זמננו'),
+             (629, 3, 'ילקוט ביאורים')",
+            "(4748, 629, 'ילקוט ביאורים על ראש השנה')",
+        );
+        let attached = secondary_db(
+            tmp.path(),
+            "unofficial.db",
+            "(10, NULL, 'ספרות עזר'), (11, 10, 'אנציקלופדיות'), (393, 11, 'אנציקלופדיה תלמודית')",
+            "(142, 393, 'אנציקלופדיה תלמודית אות ש')",
+        );
+        let spec = |source, path: std::path::PathBuf| SecondarySpec {
+            source,
+            path,
+            name: "מסד".into(),
+            immutable: false,
+        };
+        let secondary = SecondarySet {
+            fingerprint: String::new(),
+            dbs: vec![
+                Arc::new(SecondaryDb::new(spec(Source::User, user))),
+                Arc::new(SecondaryDb::new(spec(
+                    Source::Attached("lib".into()),
+                    attached,
+                ))),
+            ],
+        };
+        let db = crate::fixture_tests::fixture_db();
+        let facets = |f: super::SearchFilterParams| {
+            super::build_facets(&db, &secondary, Some(f), None).map_err(|e| e.to_string())
+        };
+
+        // a category by title, wherever it is filed
+        let f = facets(super::SearchFilterParams {
+            categories: Some(vec!["אנציקלופדיה תלמודית".into()]),
+            ..Default::default()
+        });
+        // merged into the library's tree, or under "ספרים אישיים/<the database's name>"
+        assert_eq!(
+            f.unwrap(),
+            vec![
+                "/ספרות עזר/אנציקלופדיות/אנציקלופדיה תלמודית",
+                "/ספרים אישיים/מסד/ספרות עזר/אנציקלופדיות/אנציקלופדיה תלמודית",
+            ]
+        );
+        // by its path in the library's tree: the personal root is merged away
+        let f = facets(super::SearchFilterParams {
+            categories: Some(vec!["תלמוד בבלי/מחברי זמננו/ילקוט ביאורים".into()]),
+            ..Default::default()
+        });
+        assert_eq!(
+            f.unwrap(),
+            vec![
+                "/ספרים אישיים/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים",
+                "/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים",
+            ]
+        );
+        // the library's own categories as before
+        let f = facets(super::SearchFilterParams {
+            categories: Some(vec!["תנ״ך/תורה".into()]),
+            ..Default::default()
+        });
+        assert_eq!(f.unwrap(), vec!["/תנ״ך/תורה"]);
+        // books of every source by book_uid: category path, then the index's book key
+        let f = facets(super::SearchFilterParams {
+            book_uids: Some(vec!["uid:4748".into(), "db:lib:142".into(), "id:1".into()]),
+            ..Default::default()
+        });
+        assert_eq!(
+            f.unwrap(),
+            vec![
+                "/ספרים אישיים/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים/uid:4748",
+                "/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים/uid:4748",
+                "/ספרות עזר/אנציקלופדיות/אנציקלופדיה תלמודית/db:lib:142",
+                "/ספרים אישיים/מסד/ספרות עזר/אנציקלופדיות/אנציקלופדיה תלמודית/db:lib:142",
+                "/תנ״ך/תורה/id:1",
+            ]
+        );
+        // unknown names fail loudly instead of scoping to a library category by accident
+        assert!(facets(super::SearchFilterParams {
+            categories: Some(vec!["אין כזה".into()]),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .contains("personal books"));
+        assert!(facets(super::SearchFilterParams {
+            book_uids: Some(vec!["db:other:1".into()]),
+            ..Default::default()
+        })
+        .is_err());
+    }
 
     #[test]
     fn legacy_book_versions_keep_titles_and_expose_details_separately() {
