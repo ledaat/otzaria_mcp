@@ -544,8 +544,12 @@ fn secondary_facets(spec: &crate::secondary::SecondarySpec, path: &str) -> Vec<S
     let root = format!("/{PERSONAL_ROOT}");
     match &spec.source {
         Source::User => {
-            if let Some(rest) = path.strip_prefix(&root).filter(|r| r.starts_with('/')) {
-                out.push(rest.to_string());
+            // `user_books.db` may nest the root ("ספרים אישיים/ספרים אישיים/הלכה/…"); the
+            // app's tree drops every leading level of it.
+            let mut rest = path;
+            while let Some(r) = rest.strip_prefix(&root).filter(|r| r.starts_with('/')) {
+                out.push(r.to_string());
+                rest = r;
             }
         }
         Source::Attached(_) if !spec.name.trim().is_empty() => {
@@ -587,14 +591,21 @@ fn category_facets(
             }
         }
     }
-    // A personal category may be named by its path inside the library's tree.
-    let personal = format!("{PERSONAL_ROOT}/{}", category.trim_matches('/'));
+    // A personal category may be named by its path inside the library's tree, under one
+    // or two levels of the personal root.
+    let bare = category.trim_matches('/');
+    let personal = [
+        format!("{PERSONAL_ROOT}/{bare}"),
+        format!("{PERSONAL_ROOT}/{PERSONAL_ROOT}/{bare}"),
+    ];
     let mut facets: Vec<String> = Vec::new();
     for (spec, d) in &dbs {
         // one broken database must not sink the search
         let mut id = d.category_by_path(category).ok().flatten();
-        if id.is_none() && spec.is_some_and(|s| s.source == Source::User) {
-            id = d.category_by_path(&personal).ok().flatten();
+        if spec.is_some_and(|s| s.source == Source::User) {
+            for p in &personal {
+                id = id.or_else(|| d.category_by_path(p).ok().flatten());
+            }
         }
         if let Some(id) = id {
             push(&mut facets, *spec, d.category_facet(id).unwrap_or(None));
@@ -759,6 +770,13 @@ fn build_facets(
             }
         })
         .collect())
+}
+
+/// `get_text`'s read window: the `before` lines ahead of the starting line come on
+/// top of `limit`, at most 200 lines in all. Returns (start, limit).
+fn text_window(line_index: i64, before: i64, limit: i64) -> (i64, i64) {
+    let start = (line_index.max(0) - before).max(0);
+    (start, (limit + (line_index.max(0) - start)).min(200))
 }
 
 fn invalid(e: impl std::fmt::Display) -> ErrorData {
@@ -1079,10 +1097,7 @@ impl OtzariaServer {
             .acquire(context.ct)
             .await
             .map_err(admission_error)?;
-        // the `before` lines ahead of the starting line come on top of `limit`
-        let start = (line_index.max(0) - before).max(0);
-        let limit = (limit + line_index.max(0) - start).min(200);
-        let line_index = start;
+        let (line_index, limit) = text_window(line_index, before, limit);
         let strip_html = p.strip_html.unwrap_or(true);
         let version = p.version.filter(|v| !v.trim().is_empty());
         let (snap, result) = run_blocking(admitted, self.lib.clone(), move |_snap, db| {
@@ -2035,6 +2050,18 @@ mod tests {
     }
 
     #[test]
+    fn get_text_window_keeps_before_on_top_of_limit_without_overflow() {
+        use super::text_window;
+        assert_eq!(text_window(10, 40, 50), (0, 60));
+        assert_eq!(text_window(100, 40, 50), (60, 90));
+        assert_eq!(text_window(100, 40, 200), (60, 200));
+        assert_eq!(text_window(-5, 3, 10), (0, 10));
+        // otzaria://open/book/1?index=9223372036854775807 reaches here unchanged
+        assert_eq!(text_window(i64::MAX, 0, 50), (i64::MAX, 50));
+        assert_eq!(text_window(i64::MAX, 40, 200), (i64::MAX - 40, 200));
+    }
+
+    #[test]
     fn scope_filters_reach_personal_and_attached_books() {
         use crate::secondary::{SecondaryDb, SecondarySet, SecondarySpec, Source};
         use std::sync::Arc;
@@ -2042,8 +2069,8 @@ mod tests {
         let user = secondary_db(
             tmp.path(),
             "user_books.db",
-            "(1, NULL, 'ספרים אישיים'), (2, 1, 'תלמוד בבלי'), (3, 2, 'מחברי זמננו'),
-             (629, 3, 'ילקוט ביאורים')",
+            "(1, NULL, 'ספרים אישיים'), (4, 1, 'ספרים אישיים'), (2, 4, 'תלמוד בבלי'),
+             (3, 2, 'מחברי זמננו'), (629, 3, 'ילקוט ביאורים')",
             "(4748, 629, 'ילקוט ביאורים על ראש השנה')",
         );
         let attached = secondary_db(
@@ -2091,9 +2118,11 @@ mod tests {
             categories: Some(vec!["תלמוד בבלי/מחברי זמננו/ילקוט ביאורים".into()]),
             ..Default::default()
         });
+        // (as in a real user_books.db, the root twice: the app's tree drops both)
         assert_eq!(
             f.unwrap(),
             vec![
+                "/ספרים אישיים/ספרים אישיים/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים",
                 "/ספרים אישיים/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים",
                 "/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים",
             ]
@@ -2112,6 +2141,7 @@ mod tests {
         assert_eq!(
             f.unwrap(),
             vec![
+                "/ספרים אישיים/ספרים אישיים/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים/uid:4748",
                 "/ספרים אישיים/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים/uid:4748",
                 "/תלמוד בבלי/מחברי זמננו/ילקוט ביאורים/uid:4748",
                 "/ספרות עזר/אנציקלופדיות/אנציקלופדיה תלמודית/db:lib:142",
